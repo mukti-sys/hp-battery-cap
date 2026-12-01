@@ -1,0 +1,15 @@
+[package]
+name = "victus-charge-cap-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "victus-cap-service"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+victus-charge-cap-core = { path = "../core" }
+victus-charge-cap-firmware = { path = "../firmware" }
+windows-service.workspace = true

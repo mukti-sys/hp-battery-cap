@@ -1,0 +1,16 @@
+[package]
+name = "victus-charge-cap-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "victus-cap-tray"
+path = "src/main.rs"
+
+[dependencies]
+tray-icon.workspace = true
+victus-charge-cap-core = { path = "../core" }
+victus-charge-cap-firmware = { path = "../firmware" }
+windows.workspace = true
+windows-core.workspace = true

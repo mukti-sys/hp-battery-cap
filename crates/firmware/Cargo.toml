@@ -1,0 +1,12 @@
+[package]
+name = "victus-charge-cap-firmware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+victus-charge-cap-core = { path = "../core" }
+windows.workspace = true
+windows-core.workspace = true
