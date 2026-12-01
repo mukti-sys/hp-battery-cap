@@ -1,3 +1,4 @@
+
 # Victus Battery Charge Cap (`v0.1.0`)
 
 A lightweight, safety-first Rust battery charge limiter for the **HP Victus 15-fb3xxx** (`8E5F` baseboard, `AMI F.15` BIOS) on Windows 11, where HP's BIOS exposes `Adaptive Battery Extender` without a user-configurable charge percentage cap.
@@ -27,6 +28,50 @@ Five-crate Rust workspace (`edition = "2024"`):
 - `crates/service` (`victus-charge-cap-service` -> `victus-cap-service.exe`): Session-0 `LocalSystem` Windows service running on an STA COM thread with sleep/wake (`POWER_EVENT`) handling and `PRESHUTDOWN`/`STOP` `Auto` restoration.
 - `crates/cli` (`victus-charge-cap-cli` -> `victus-cap.exe`): diagnostics (`diagnose`), manual mode switch (`set`), foreground test loop (`run`), service installer/controller (`service`), and unprivileged IPC control (`status`, `limits`, `bypass`, `pause`, `resume`, `debug`).
 - `crates/tray` (`victus-charge-cap-tray` -> `victus-cap-tray.exe`): low-overhead Win32 tray icon (`tray-icon` + `muda`, programmatic 32x32 RGBA icons, single-instance mutex) communicating with the service over `\\.\pipe\VictusChargeCap`.
+
+---
+
+## How It Works Under the Hood (Technical Deep-Dive)
+
+### 1. Firmware & Embedded Controller (EC) Mechanism
+Even though HP's BIOS menu does not expose a custom charge-limit percentage, HP's **Embedded Controller (EC)**—which manages the battery charger IC, power rails, and MOSFETs—still implements charge control via the ACPI/WMI mailbox (`root\wmi:hpqBIntM`, instance `ACPI\PNP0C14\0_0`, `CommandType = 0x2B`):
+
+```mermaid
+flowchart LR
+    Tray["victus-cap-tray.exe / victus-cap.exe\n(Unprivileged User Session 1)"] -->|"Typed JSON IPC <= 4 KiB\n(\\\\.\\pipe\\VictusChargeCap)"| Service["victus-cap-service.exe\n(Session 0 LocalSystem)"]
+    Service -->|"Read: hpqBIOSInt4 (Cmd=1)\n+ Win32 / WMI Battery Telemetry"| WMI["root\\wmi:hpqBIntM\n(ACPI\\PNP0C14\\0_0)"]
+    Service -->|"Write: hpqBIOSInt0 (Cmd=2)\nAuto (0x0000) or Inhibit (0x0500) only"| WMI
+    WMI -->|"EC Charger Control\nSECU -> PASS + Readback Verify"| EC["HP Embedded Controller (EC)"]
+    EC -->|"AC Adapter Power\nFeeds Motherboard Directly"| Load["CPU / GPU / Display\n(AC Bypass)"]
+    EC -.->|"Inhibit (0x0500): Charge MOSFET Off\n0 mW Charge Rate, Resting Voltage"| Batt["Battery Pack"]
+```
+
+- **Read (`Command = 1`, `hpqBIOSInt4`):** Polls the EC's charger status byte (`0` = `auto`, `1` = `auto / charging`, `2` = `discharging`, `3` = `hold / SBTC`, `4` = `inhibit / SBIS`).
+- **Write (`Command = 2`, `hpqBIOSInt0`):** Constrained by `DesiredChargeMode` ([model.rs](crates/core/src/model.rs)) to two safe payloads only:
+  - `Auto` (`0x0000`): normal HP charging behavior.
+  - `Inhibit` (`0x0500`): tells the EC to isolate the battery charging circuit while AC power stays connected.
+- **AC Power Bypass Behavior:** When `Inhibit (0x0500)` is active, the AC power adapter supplies the CPU, GPU, and motherboard directly while the battery rests with `0 mW` charge current, pack voltage relaxes (e.g., from ~`17.14 V` charging down to ~`16.28 V` resting), and the charging LED turns white.
+
+### 2. Why Two Separate Processes Exist (`Session 0` vs `Session 1`)
+- **`victus-cap-service.exe` (`Session 0`, `LocalSystem`):** HP's `hpqBIntM` WMI methods require `Administrator` or `LocalSystem` rights. Running as an auto-start Windows service enforces limits cleanly from boot with zero UAC prompts, tracks Windows sleep/wake (`POWER_EVENT`) and shutdown (`PRESHUTDOWN`), and reads/writes `%ProgramData%\VictusChargeCap\config.toml` atomically (`MoveFileExW`).
+- **`victus-cap-tray.exe` & `victus-cap.exe` (`Session 1`, Standard User):** Unprivileged user controls talk to the service over `\\.\pipe\VictusChargeCap` (`PIPE_REJECT_REMOTE_CLIENTS`). The tray uses native Win32 (`tray-icon` + `muda`) with pre-rendered 32×32 RGBA bitmaps (`0%` CPU, `0%` GPU, ~`1.3 MB` private memory) so it never steals focus or GPU frames during games.
+
+### 3. Tick-by-Tick State Machine & Hysteresis Flow (`15s` Loop)
+Evaluated deterministically in [controller.rs](crates/core/src/controller.rs):
+
+1. **Charging (`soc_pct < stop_pct`, e.g. `< 80%`) -> `ChargingAuto`:** Reads telemetry and `hpqBIOSInt4` every `15s` without writing when firmware is already `auto / charging (1)`.
+   - *AC plug-in soft-start debounce:* When AC is freshly connected on `8E5F`, the EC briefly enters `hold / SBTC (3)` (~2 W) for ~5 seconds before fast charging ramps up. The controller waits **2 consecutive `Hold` ticks** before emitting `Auto` so normal AC plug-in completes with zero redundant WMI writes.
+2. **Cap Reached (`soc_pct >= stop_pct`, e.g. `80%`) -> `LimitingInhibit`:** Emits a single `Inhibit (0x0500)` write, confirms `rwReturnCode == 0` + `Sign == "PASS"`, and verifies readback (`150ms` + `350ms` retry) returns `inhibit / SBIS (4)`.
+3. **Hysteresis Deadband (`start_pct < soc_pct < stop_pct`, e.g. `76%–79%`):** Once in `LimitingInhibit`, the controller keeps `Inhibit` locked through small fuel-gauge fluctuations instead of flip-flopping at `79%/80%`. Only dropping to `<= start_pct` (`75%`) switches back to `Auto (0x0000)`.
+4. **One-Shot Bypass & Sleep/Shutdown Recovery:**
+   - **Charge to 100% Once (Bypass):** Restores `Auto`, charges to `100%` (or `99%` idle), clears bypass automatically, and re-engages `LimitingInhibit` (unplugging AC also clears bypass).
+   - **Pause / Stop / Preshutdown:** Immediately restores `Auto (0x0000)`.
+
+### 4. Observed Live Hardware Validation (`8E5F` / `AMI F.15`)
+During a `38`-minute plugged-in gaming session captured at `15s` resolution via `victus-cap debug on` (`141` logged rows at the `80% / 75%` cap):
+- **Single WMI write on cap engagement:** `06:34:06Z` -> `inhibit / SBIS (4)` (`rwReturnCode = 0`)
+- **Firmware lock:** `140 / 140` telemetry rows stayed `inhibit / SBIS (4)` (`drifts = 0`, `write_errors = 0`)
+- **Zero hybrid drain or trickle charge:** `soc_pct = 80%` (`80..80%`), `charge_rate_mw = 0` across all `139` post-cap ticks, `discharge_rate_mw = 0` across all `140` telemetry rows, pack voltage relaxed `17143 mV -> 16283 mV`.
 
 ---
 
@@ -154,3 +199,10 @@ $cli = "C:\Program Files\VictusChargeCap\victus-cap.exe"
 - `Win32_Battery.DesignVoltage` may report unavailable while charging (`None` in telemetry).
 - Physically unplugging and replugging AC while the laptop is shut down resets the EC back to `Auto` until Windows boots and `VictusChargeCap` starts.
 - Reference PowerShell diagnostic scripts used during initial WMI protocol verification (`HpWmiCommon.ps1`, `diagnose-battery-wmi.ps1`, `test-inhibit.ps1`) remain in the repository root.
+
+---
+
+## License
+
+Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) for full terms.
+
